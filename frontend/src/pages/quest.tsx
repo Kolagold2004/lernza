@@ -1,8 +1,9 @@
 // frontend/src/pages/quest.tsx (wired to on-chain data)
-import { useState, useMemo, useCallback, useEffect } from "react"
-import { ToastContainer } from "@/components/toast"
+import { useState, useMemo } from "react"
+import { useQueryClient, useQuery } from "@tanstack/react-query"
 import { useToast } from "@/hooks/use-toast"
 import { useWallet } from "@/hooks/use-wallet"
+import { milestoneClient } from "@/lib/contracts/milestone"
 import {
   useQuest,
   useMilestones,
@@ -10,49 +11,69 @@ import {
   useRewardPool,
   useTotalReservedReward,
 } from "@/hooks/use-quest-data"
+import type { DisputeOutcome } from "@/lib/contracts/milestone-client"
+import { questClient } from "@/lib/contracts/quest"
 import { milestoneClient } from "@/lib/contracts/milestone"
 import { PageMetadata } from "@/components/PageMetadata"
 import { buildQuestMetadata } from "@/lib/questMetadata"
-import type { QuestInfo } from "@/lib/contract-types"
-import { QuestHeaderPanel } from "@/components/quest/QuestHeaderPanel"
-import { StatsPanel } from "@/components/quest/StatsPanel"
-import { ProgressPanel } from "@/components/quest/ProgressPanel"
+import { QuestStatus, type QuestInfo } from "@/lib/contract-types"
 import { TabsNavigation, type QuestTab } from "@/components/quest/TabsNavigation"
-import { MilestonesSection } from "@/components/quest/MilestonesSection"
-import { EnrolleesSection } from "@/components/quest/EnrolleesSection"
-import { BatchClaimResultDialog } from "@/components/quest/BatchClaimResultDialog"
 import { TimelineSection } from "@/components/quest/TimelineSection"
-import { QuestAnalyticsDashboard } from "@/components/analytics/QuestAnalyticsDashboard"
 import { ReferralCard } from "@/components/referral/ReferralCard"
-import { ReportQuestDialog } from "@/components/report-quest-dialog"
-import { batchClaimRewards } from "@/lib/contracts/batch-claims"
 import { Button } from "@/components/ui/button"
 import { SectionErrorBoundary } from "@/components/error-boundary"
 import { LoadingState } from "@/components/ui/async-states"
-import { storePendingReferral, recordReferralEnrollment } from "@/lib/referrals"
-import type { BatchClaimSummary, MilestoneClaimResult } from "@/lib/contract-types"
+import { useReferralCapture } from "./quest/use-referral-capture"
+import { useQuestCompletions } from "./quest/use-quest-completions"
+import { useMilestoneStats } from "./quest/use-milestone-stats"
+import { useQuestDisputes } from "./quest/use-quest-disputes"
+import { useQuestClaims } from "./quest/use-quest-claims"
+import { useEnrolleeActions } from "./quest/use-enrollee-actions"
+import { QuestPanels } from "./quest/quest-panels"
+import { QuestMilestonesTab } from "./quest/quest-milestones-tab"
+import { QuestEnrolleesTab } from "./quest/quest-enrollees-tab"
+import { QuestAnalyticsTab } from "./quest/quest-analytics-tab"
+import { QuestDialogs } from "./quest/quest-dialogs"
 
 interface QuestViewProps {
   questId: number
   onBack: () => void
 }
 
+/**
+ * Quest detail page. Owns tab selection and dialog visibility; on-chain data
+ * loading and the individual sections live in `./quest/`.
+ */
 export function QuestView({ questId, onBack }: QuestViewProps) {
   const [activeTab, setActiveTab] = useState<QuestTab>("milestones")
-  const { toasts, addToast, removeToast } = useToast()
+  const [isTransferDialogOpen, setIsTransferDialogOpen] = useState(false)
+  const [isReportOpen, setIsReportOpen] = useState(false)
+  const { addToast } = useToast()
   const { address } = useWallet()
+  const queryClient = useQueryClient()
 
-  useEffect(() => {
-    if (typeof window !== "undefined") {
-      const params = new URLSearchParams(window.location.search)
-      const ref = params.get("ref")
-      if (ref) {
-        storePendingReferral(questId, ref)
-      }
-    }
-  }, [questId])
+  useReferralCapture(questId)
 
   const { data: quest, isLoading: questLoading, error: questError } = useQuest(questId)
+
+  const { data: prerequisitesMet = true, isLoading: prerequisitesLoading } = useQuery({
+    queryKey: ["prerequisitesMet", quest?.id, address],
+    queryFn: async () => {
+      if (!address || !quest?.prerequisiteQuestIds?.length) return true
+      for (const reqId of quest.prerequisiteQuestIds) {
+        const reqMilestones = await milestoneClient.getMilestones(reqId)
+        if (reqMilestones.length === 0) return false
+        // Check each milestone is completed
+        for (const reqMilestone of reqMilestones) {
+          const isCompleted = await milestoneClient.isCompleted(reqId, reqMilestone.id, address)
+          if (!isCompleted) return false
+        }
+      }
+      return true
+    },
+    enabled: !!address && !!quest?.prerequisiteQuestIds?.length,
+  })
+
   const {
     data: milestonesData,
     isLoading: milestonesLoading,
@@ -69,232 +90,31 @@ export function QuestView({ questId, onBack }: QuestViewProps) {
   const milestones = milestonesData ?? []
   const enrolleeAddresses = enrolleesData ?? []
 
-  // Batch claim state
-  const [isClaiming, setIsClaiming] = useState(false)
-  const [claimSummary, setClaimSummary] = useState<BatchClaimSummary | null>(null)
-  const [isClaimDialogOpen, setIsClaimDialogOpen] = useState(false)
-  const [isRetrying, setIsRetrying] = useState(false)
+  const { completions } = useQuestCompletions({ questId, enrolleeAddresses, milestones })
+  const { totalReward, completedMilestones, isComplete, earnedReward } = useMilestoneStats(
+    milestones,
+    completions
+  )
 
-  // Report state
-  const [isReportOpen, setIsReportOpen] = useState(false)
+  const {
+    enrolleeToRemove,
+    setEnrolleeToRemove,
+    handleAddEnrollee,
+    handleAddMilestone,
+    handleVerifyCompletion,
+    handleRemoveEnrollee,
+    confirmRemoveEnrollee,
+  } = useEnrolleeActions({ questId, address: address ?? undefined, quest, addToast, queryClient })
 
-  // Fetch completion status for each enrollee x milestone combination
-  const [completionMap, setCompletionMap] = useState<Record<string, boolean>>({})
+  const disputes = useQuestDisputes({ questId, address: address ?? undefined, quest, milestones, addToast })
+  const claims = useQuestClaims({ questId, addToast })
 
-  // Load completions when enrollees or milestones change
-  useEffect(() => {
-    if (enrolleeAddresses.length === 0 || milestones.length === 0) {
-      setCompletionMap({})
-      return
-    }
-
-    let cancelled = false
-
-    const loadCompletions = async () => {
-      try {
-        const entries: [string, boolean][] = []
-        for (const enrollee of enrolleeAddresses) {
-          for (const milestone of milestones) {
-            const completed = await milestoneClient.isCompleted(questId, milestone.id, enrollee)
-            entries.push([`${enrollee}-${milestone.id}`, completed])
-          }
-        }
-        if (!cancelled) {
-          setCompletionMap(Object.fromEntries(entries))
-        }
-      } catch {
-        // Silently handle — completions will show as incomplete
-      }
-    }
-
-    void loadCompletions()
-    return () => {
-      cancelled = true
-    }
-  }, [questId, enrolleeAddresses, milestones])
-
-  // Build enrollees list for sections
   const enrollees = useMemo(
     () => enrolleeAddresses.map((addr, index) => ({ id: index, address: addr })),
     [enrolleeAddresses]
   )
 
-  // Build completions array from the map for section components
-  const completions = useMemo(() => {
-    const result: { milestoneId: number; enrollee: string; completed: boolean }[] = []
-    for (const enrollee of enrolleeAddresses) {
-      for (const milestone of milestones) {
-        const key = `${enrollee}-${milestone.id}`
-        if (completionMap[key]) {
-          result.push({ milestoneId: milestone.id, enrollee, completed: true })
-        }
-      }
-    }
-    return result
-  }, [enrolleeAddresses, milestones, completionMap])
-
-  // Memoised derivations
-  const { totalReward, completedMilestones, isComplete, earnedReward } = useMemo(() => {
-    const total = milestones.reduce((sum, m) => sum + Number(m.rewardAmount), 0)
-    const completedSet = new Set(completions.filter(c => c.completed).map(c => c.milestoneId))
-    const completed = completedSet.size
-    return {
-      totalReward: total,
-      completedMilestones: completed,
-      isComplete: completed === milestones.length && milestones.length > 0,
-      earnedReward: milestones
-        .filter(m => completedSet.has(m.id))
-        .reduce((sum, m) => sum + Number(m.rewardAmount), 0),
-    }
-  }, [milestones, completions])
-
-  const handleAddEnrollee = useCallback(() => {
-    if (address) {
-      recordReferralEnrollment(questId, address)
-    }
-    addToast("Add enrollee clicked", "info")
-  }, [addToast, address, questId])
-
-  const handleAddMilestone = useCallback(() => {
-    addToast("Add milestone clicked", "info")
-  }, [addToast])
-
-  const handleVerifyCompletion = useCallback(
-    (milestoneId: number) => {
-      addToast(`Verified milestone ${milestoneId}`, "success")
-    },
-    [addToast]
-  )
-
-  const handleClaimRewards = useCallback(
-    async (
-      enrollee: { id: number; address: string },
-      claimableMilestones: { id: number; title: string; rewardAmount: number }[]
-    ) => {
-      setIsClaiming(true)
-      setClaimSummary(null)
-
-      try {
-        const inputs = claimableMilestones.map(m => ({
-          milestoneId: m.id,
-          title: m.title,
-          rewardAmount: BigInt(m.rewardAmount),
-        }))
-
-        const summary = await batchClaimRewards(
-          enrollee.address,
-          questId,
-          enrollee.address,
-          inputs,
-          {
-            onProgress: (result, index, total) => {
-              if (result.status === "success") {
-                addToast(
-                  `Claimed "${result.milestoneTitle}" (${index + 1}/${total})`,
-                  "success",
-                  2000
-                )
-              } else {
-                addToast(
-                  `Failed to claim "${result.milestoneTitle}": ${result.error || "Unknown error"}`,
-                  "error",
-                  4000
-                )
-              }
-            },
-          }
-        )
-
-        setClaimSummary(summary)
-        setIsClaimDialogOpen(true)
-
-        if (summary.failureCount === 0) {
-          addToast(`Successfully claimed all ${summary.successCount} milestones!`, "success", 5000)
-        } else if (summary.successCount > 0) {
-          addToast(
-            `${summary.successCount} claimed, ${summary.failureCount} failed. Review details.`,
-            "warning",
-            6000
-          )
-        } else {
-          addToast(`All ${summary.failureCount} claims failed. Check details.`, "error", 6000)
-        }
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : "Batch claim failed"
-        addToast(`Claim process error: ${message}`, "error", 6000)
-      } finally {
-        setIsClaiming(false)
-      }
-    },
-    [questId, addToast]
-  )
-
-  const handleRetryFailed = useCallback(
-    async (failedResults: MilestoneClaimResult[]) => {
-      setIsRetrying(true)
-
-      try {
-        const retryInputs = failedResults.map(r => ({
-          milestoneId: r.milestoneId,
-          title: r.milestoneTitle,
-          rewardAmount: r.rewardAmount ?? 0n,
-        }))
-
-        const enrollee = claimSummary?.enrollee || ""
-        const retrySummary = await batchClaimRewards(enrollee, questId, enrollee, retryInputs, {
-          onProgress: (result, index, total) => {
-            if (result.status === "success") {
-              addToast(
-                `Retry: Claimed "${result.milestoneTitle}" (${index + 1}/${total})`,
-                "success",
-                2000
-              )
-            } else {
-              addToast(
-                `Retry: Failed "${result.milestoneTitle}": ${result.error || "Unknown error"}`,
-                "error",
-                4000
-              )
-            }
-          },
-        })
-
-        const previousSuccesses = claimSummary?.results.filter(r => r.status === "success") || []
-        const mergedResults = [...previousSuccesses, ...retrySummary.results]
-
-        const mergedSummary: BatchClaimSummary = {
-          results: mergedResults,
-          successCount: mergedResults.filter(r => r.status === "success").length,
-          failureCount: mergedResults.filter(r => r.status === "failed").length,
-          totalAmount: (claimSummary?.totalAmount ?? 0n) + retrySummary.totalAmount,
-          questId,
-          enrollee,
-        }
-
-        setClaimSummary(mergedSummary)
-
-        if (retrySummary.failureCount === 0) {
-          addToast("All retried claims succeeded!", "success", 5000)
-        } else {
-          addToast(
-            `${retrySummary.successCount} retried claims succeeded, ${retrySummary.failureCount} still failed.`,
-            "warning",
-            6000
-          )
-        }
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : "Retry failed"
-        addToast(`Retry error: ${message}`, "error", 6000)
-      } finally {
-        setIsRetrying(false)
-      }
-    },
-    [questId, claimSummary, addToast]
-  )
-
-  const handleCloseClaimDialog = () => setIsClaimDialogOpen(false)
-
-  const isLoading = questLoading || milestonesLoading || enrolleesLoading
+  const isLoading = questLoading || milestonesLoading || enrolleesLoading || prerequisitesLoading
   const error = questError || milestonesError || enrolleesError
 
   if (isLoading) {
@@ -324,41 +144,39 @@ export function QuestView({ questId, onBack }: QuestViewProps) {
     description: m.description,
     rewardAmount: Number(m.rewardAmount),
     prerequisiteIds: m.prerequisiteIds,
+    deadline: m.deadline ?? 0,
   }))
+
+  const { isQuestOwner } = disputes
 
   return (
     <div className="relative mx-auto max-w-6xl px-4 py-8 sm:px-6">
       <div className="bg-grid-dots pointer-events-none absolute inset-0 opacity-30" />
 
-      <SectionErrorBoundary label="Quest header">
-        <QuestHeaderPanel
-          questId={questId}
-          questName={quest.name}
-          questDescription={quest.description}
-          isComplete={isComplete}
-          isArchived={quest.status === 1 || String(quest.status) === "Archived"}
-          onBack={onBack}
-          onAddEnrollee={handleAddEnrollee}
-          onAddMilestone={handleAddMilestone}
-          onToast={addToast}
-        />
-      </SectionErrorBoundary>
-
-      <SectionErrorBoundary label="Quest stats">
-        <StatsPanel
-          enrolleesCount={enrollees.length}
-          milestonesCount={milestones.length}
-          poolBalance={Number(poolBalance)}
-          reservedReward={Number(reservedReward)}
-          totalReward={totalReward}
-        />
-
-        <ProgressPanel
-          completedMilestones={completedMilestones}
-          totalMilestones={milestones.length}
-          earnedReward={earnedReward}
-        />
-      </SectionErrorBoundary>
+      <QuestPanels
+        questId={questId}
+        questName={quest.name}
+        questDescription={quest.description}
+        isComplete={isComplete}
+        isArchived={quest.status === QuestStatus.Archived || quest.status === QuestStatus.Cancelled}
+        isSuspended={quest.status === QuestStatus.Suspended}
+        isEnrollDisabled={!prerequisitesMet}
+        enrollDisabledReason={!prerequisitesMet ? "You must complete prerequisite quests before enrolling." : undefined}
+        onBack={onBack}
+        onAddEnrollee={handleAddEnrollee}
+        onAddMilestone={handleAddMilestone}
+        onTransferOwnership={
+          isQuestOwner ? () => setIsTransferDialogOpen(true) : undefined
+        }
+        onToast={addToast}
+        enrolleesCount={enrollees.length}
+        milestonesCount={milestones.length}
+        poolBalance={Number(poolBalance)}
+        reservedReward={Number(reservedReward)}
+        totalReward={totalReward}
+        completedMilestones={completedMilestones}
+        earnedReward={earnedReward}
+      />
 
       <TabsNavigation
         activeTab={activeTab}
@@ -370,29 +188,32 @@ export function QuestView({ questId, onBack }: QuestViewProps) {
       />
 
       {activeTab === "milestones" && (
-        <SectionErrorBoundary label="Milestones">
-          <MilestonesSection
-            milestones={mappedMilestones}
-            completions={completions}
-            enrollees={enrollees}
-            questId={questId}
-            onAddMilestone={handleAddMilestone}
-            onVerifyCompletion={handleVerifyCompletion}
-          />
-        </SectionErrorBoundary>
+        <QuestMilestonesTab
+          questId={questId}
+          mappedMilestones={mappedMilestones}
+          completions={completions}
+          enrollees={enrollees}
+          onAddMilestone={handleAddMilestone}
+          onVerifyCompletion={handleVerifyCompletion}
+          disputeStates={disputes.disputeStates}
+          ownerDisputes={disputes.ownerDisputes}
+          canResolveDisputes={isQuestOwner}
+          onOpenDispute={isQuestOwner ? undefined : disputes.handleOpenDispute}
+          onResolveDispute={isQuestOwner ? disputes.handleResolveDispute : undefined}
+          isDisputePending={disputes.isDisputePending}
+        />
       )}
 
       {activeTab === "enrollees" && (
-        <SectionErrorBoundary label="Enrollees">
-          <EnrolleesSection
-            enrollees={enrollees}
-            milestones={mappedMilestones}
-            completions={completions}
-            onAddEnrollee={handleAddEnrollee}
-            onClaimRewards={handleClaimRewards}
-            isClaiming={isClaiming}
-          />
-        </SectionErrorBoundary>
+        <QuestEnrolleesTab
+          enrollees={enrollees}
+          mappedMilestones={mappedMilestones}
+          completions={completions}
+          onAddEnrollee={handleAddEnrollee}
+          onClaimRewards={claims.handleClaimRewards}
+          isClaiming={claims.isClaiming}
+          onRemoveEnrollee={isQuestOwner ? handleRemoveEnrollee : undefined}
+        />
       )}
 
       {activeTab === "timeline" && (
@@ -415,40 +236,16 @@ export function QuestView({ questId, onBack }: QuestViewProps) {
       )}
 
       {activeTab === "analytics" && (
-        <SectionErrorBoundary label="Quest Analytics">
-          <QuestAnalyticsDashboard
-            questId={questId}
-            questTitle={quest.name}
-            createdAt={quest.createdAt}
-            totalEnrollees={enrollees.length}
-            completedLearners={
-              enrollees.filter(e => {
-                const userCompletions = completions.filter(
-                  c => c.enrollee === e.address && c.completed
-                )
-                return userCompletions.length === milestones.length && milestones.length > 0
-              }).length
-            }
-            inProgressLearners={
-              enrollees.filter(e => {
-                const userCompletions = completions.filter(
-                  c => c.enrollee === e.address && c.completed
-                )
-                return userCompletions.length > 0 && userCompletions.length < milestones.length
-              }).length
-            }
-            stalledLearners={
-              enrollees.filter(e => {
-                const userCompletions = completions.filter(
-                  c => c.enrollee === e.address && c.completed
-                )
-                return userCompletions.length === 0
-              }).length
-            }
-            totalDistributedTokens={Number(reservedReward)}
-            poolRemaining={Number(poolBalance)}
-          />
-        </SectionErrorBoundary>
+        <QuestAnalyticsTab
+          questId={questId}
+          questTitle={quest.name}
+          createdAt={quest.createdAt}
+          enrollees={enrollees}
+          completions={completions}
+          milestoneCount={milestones.length}
+          totalDistributedTokens={Number(reservedReward)}
+          poolRemaining={Number(poolBalance)}
+        />
       )}
 
       <div className="mt-8 flex justify-center">
@@ -462,22 +259,29 @@ export function QuestView({ questId, onBack }: QuestViewProps) {
         </Button>
       </div>
 
-      {quest && <PageMetadata {...buildQuestMetadata(quest as unknown as QuestInfo, questId)} />}
-      <ToastContainer toasts={toasts} onRemove={removeToast} />
+      {quest && <PageMetadata {...buildQuestMetadata(quest, questId)} />}
+      {/* No ToastContainer here: `App.tsx` already renders a single app-level
+          container. A second one produced duplicate containers competing over
+          the same toast state. */}
 
-      <BatchClaimResultDialog
-        isOpen={isClaimDialogOpen}
-        summary={claimSummary}
-        onClose={handleCloseClaimDialog}
-        onRetryFailed={handleRetryFailed}
-        isRetrying={isRetrying}
-      />
-
-      <ReportQuestDialog
-        isOpen={isReportOpen}
+      <QuestDialogs
         questId={questId}
         questName={quest.name}
-        onClose={() => setIsReportOpen(false)}
+        currentOwner={quest.owner}
+        isQuestOwner={isQuestOwner}
+        isClaimDialogOpen={claims.isClaimDialogOpen}
+        claimSummary={claims.claimSummary}
+        onCloseClaimDialog={claims.handleCloseClaimDialog}
+        onRetryFailed={claims.handleRetryFailed}
+        isRetrying={claims.isRetrying}
+        isReportOpen={isReportOpen}
+        onOpenReport={() => setIsReportOpen(true)}
+        onCloseReport={() => setIsReportOpen(false)}
+        enrolleeToRemove={enrolleeToRemove}
+        onCancelRemoveEnrollee={() => setEnrolleeToRemove(null)}
+        onConfirmRemoveEnrollee={confirmRemoveEnrollee}
+        isTransferDialogOpen={isTransferDialogOpen}
+        onCloseTransfer={() => setIsTransferDialogOpen(false)}
       />
     </div>
   )

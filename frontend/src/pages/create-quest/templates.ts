@@ -1,9 +1,10 @@
 import type { Step1Values, Step2Values } from "./types"
 
 export interface QuestTemplate {
-  id: "onboarding" | "api-development" | "smart-contract-development" | "frontend-fundamentals"
+  id: string
   name: string
   description: string
+  audience?: string
   step1: Step1Values
   step2: Step2Values
 }
@@ -20,8 +21,115 @@ const milestone = (
   prerequisiteIds,
 })
 
-/** Starter paths are deliberately ordinary form data: creators can edit every field before publishing. */
+/** Pre-built quest templates for common use cases. Creators can edit every field before publishing. */
 export const QUEST_TEMPLATES: QuestTemplate[] = [
+  {
+    id: "course",
+    name: "Self-paced course",
+    description:
+      "Guide learners through a structured curriculum from fundamentals to a final project.",
+    audience: "Courses",
+    step1: {
+      name: "Master the Fundamentals",
+      description:
+        "Build a strong foundation through guided lessons, practical exercises, and a final project.",
+      category: "Education",
+      tags: ["course", "learning", "project"],
+      referralBonus: 10,
+    },
+    step2: {
+      milestones: [
+        milestone(
+          "Learn the fundamentals",
+          "Complete the core lessons and explain the key concepts in your own words.",
+          25
+        ),
+        milestone(
+          "Practice with exercises",
+          "Submit solutions to the practical exercises and demonstrate your understanding.",
+          50,
+          [0]
+        ),
+        milestone(
+          "Build a final project",
+          "Create and submit a project that applies the skills from the course.",
+          100,
+          [1]
+        ),
+      ],
+    },
+  },
+  {
+    id: "bootcamp",
+    name: "Intensive bootcamp",
+    description: "Turn a focused curriculum into weekly checkpoints with hands-on deliverables.",
+    audience: "Bootcamps",
+    step1: {
+      name: "Launch Your Skills",
+      description:
+        "An intensive learning sprint with weekly deliverables, peer feedback, and a capstone project.",
+      category: "Bootcamp",
+      tags: ["bootcamp", "intensive", "capstone"],
+      referralBonus: 10,
+    },
+    step2: {
+      milestones: [
+        milestone(
+          "Week 1: Foundations",
+          "Complete the onboarding material and submit your first hands-on assignment.",
+          50
+        ),
+        milestone(
+          "Week 2: Build",
+          "Build a working feature using the techniques covered in the bootcamp.",
+          75,
+          [0]
+        ),
+        milestone(
+          "Week 3: Collaborate",
+          "Review a peer's work and improve your own project using the feedback.",
+          75,
+          [1]
+        ),
+        milestone(
+          "Week 4: Ship the capstone",
+          "Present and submit a polished capstone project for final review.",
+          150,
+          [2]
+        ),
+      ],
+    },
+  },
+  {
+    id: "skill-challenge",
+    name: "Skill challenge",
+    description:
+      "Create a short, outcome-focused challenge that rewards learners for proving a skill.",
+    audience: "Challenges",
+    step1: {
+      name: "Prove Your Skills",
+      description:
+        "Complete a focused challenge and show what you can do with a practical submission.",
+      category: "Skill Challenge",
+      tags: ["challenge", "practice", "skills"],
+      referralBonus: 10,
+    },
+    step2: {
+      milestones: [
+        milestone(
+          "Study the brief",
+          "Review the challenge requirements and outline your approach.",
+          25
+        ),
+        milestone(
+          "Complete the challenge",
+          "Submit a solution that meets the challenge requirements.",
+          75,
+          [0]
+        ),
+      ],
+    },
+  },
   {
     id: "onboarding",
     name: "Team onboarding",
@@ -147,3 +255,7 @@ export const QUEST_TEMPLATES: QuestTemplate[] = [
     },
   },
 ]
+
+export function getQuestTemplate(id: string): QuestTemplate | undefined {
+  return QUEST_TEMPLATES.find((t) => t.id === id)
+}

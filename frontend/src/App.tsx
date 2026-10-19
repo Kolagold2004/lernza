@@ -16,6 +16,7 @@ import { I18nProvider } from "@/i18n"
 import { useWallet } from "@/hooks/use-wallet"
 import { OnboardingTutorial } from "@/components/onboarding-tutorial"
 import { useOnboarding } from "@/hooks/use-onboarding"
+import { useRpcHealth } from "@/hooks/use-rpc-health"
 import { reconcilePendingTransactions } from "@/lib/contracts/client"
 
 // Code-split heavy pages — they load on first visit to that route.
@@ -28,9 +29,12 @@ const CreatorProfile = lazy(() => import("@/pages/creator").then((m) => ({ defau
 const CreatorDashboard = lazy(() => import("@/pages/creator-dashboard").then((m) => ({ default: m.CreatorDashboard })))
 const AnalyticsPage = lazy(() => import("@/pages/analytics").then((m) => ({ default: m.Analytics })))
 const CertificateView = lazy(() => import("@/pages/certificate").then((m) => ({ default: m.CertificateView })))
+const NotificationsPage = lazy(() => import("@/pages/notifications").then((m) => ({ default: m.NotificationsPage })))
 import { useToast } from "@/hooks/use-toast"
 import { subscribeToasts } from "@/lib/notifications"
 import { useQuestEventStream } from "@/hooks/use-quest-events"
+import { useDeadlineReminders } from "@/hooks/use-deadline-reminders"
+import { OfflineBanner } from "@/components/offline-banner"
 
 // ─── Routing ───────────────────────────────────────────────────────────────────
 
@@ -43,6 +47,7 @@ const VALID_PAGES = [
   "leaderboard",
   "history",
   "analytics",
+  "notifications",
   "terms",
   "privacy",
 ] as const
@@ -68,7 +73,7 @@ function SessionGuard({ children, onDenied }: { children: ReactNode; onDenied: (
   return verified ? <>{children}</> : <PageSkeleton />
 }
 
-function pathToPage(pathname: string): {
+export function pathToPage(pathname: string): {
   page: Page
   questId: number | null
   creatorAddress: string | null
@@ -88,6 +93,7 @@ function pathToPage(pathname: string): {
   if (clean === "/leaderboard") return { page: "leaderboard", questId: null, creatorAddress: null, certificateId: null }
   if (clean === "/history") return { page: "history", questId: null, creatorAddress: null, certificateId: null }
   if (clean === "/analytics") return { page: "analytics", questId: null, creatorAddress: null, certificateId: null }
+  if (clean === "/notifications") return { page: "notifications", questId: null, creatorAddress: null, certificateId: null }
   if (clean === "/terms") return { page: "terms", questId: null, creatorAddress: null, certificateId: null }
   if (clean === "/privacy") return { page: "privacy", questId: null, creatorAddress: null, certificateId: null }
 
@@ -134,6 +140,14 @@ function App() {
   const onboarding = useOnboarding()
   const { connected } = useWallet()
   useQuestEventStream(connected)
+  // Periodic Soroban RPC health checks, so the client can fail over to a
+  // fallback endpoint. Owned by this component: stopped on unmount instead of
+  // running forever from module load.
+  useRpcHealth()
+  // 24-hour deadline reminders. These come from quest state rather than the
+  // event stream, because a deadline entering its final day emits no contract
+  // event to poll for.
+  useDeadlineReminders(connected)
 
   // Auto-trigger the tutorial the first time a wallet connects (if not yet completed)
   useEffect(() => {
@@ -186,75 +200,121 @@ function App() {
     const page = state.page
     if (page === "quest" && state.questId !== null) {
       return (
-        <Suspense fallback={<PageSkeleton />}>
-          <QuestView questId={state.questId} onBack={() => handleNavigate("dashboard")} />
-        </Suspense>
+        <SectionErrorBoundary label="Quest View">
+          <Suspense fallback={<PageSkeleton />}>
+            <QuestView questId={state.questId} onBack={() => handleNavigate("dashboard")} />
+          </Suspense>
+        </SectionErrorBoundary>
       )
     }
 
     switch (page) {
       case "landing":
-        return <Landing onNavigate={handleNavigate} />
+        return (
+          <SectionErrorBoundary label="Landing">
+            <Landing onNavigate={handleNavigate} />
+          </SectionErrorBoundary>
+        )
       case "dashboard":
         return (
-          <Suspense fallback={<PageSkeleton />}>
-            <Dashboard
-              onSelectQuest={handleSelectQuest}
-              onCreateQuest={() => handleNavigate("create-quest")}
-              onLaunchTutorial={() => onboarding.open(0)}
-            />
-          </Suspense>
+          <SectionErrorBoundary label="Dashboard">
+            <Suspense fallback={<PageSkeleton />}>
+              <Dashboard
+                onSelectQuest={handleSelectQuest}
+                onCreateQuest={() => handleNavigate("create-quest")}
+                onLaunchTutorial={() => onboarding.open(0)}
+              />
+            </Suspense>
+          </SectionErrorBoundary>
         )
       case "create-quest":
         return (
-          <Suspense fallback={<PageSkeleton />}>
-            <CreateQuest onBack={() => handleNavigate("dashboard")} />
-          </Suspense>
+          <SectionErrorBoundary label="Create Quest">
+            <Suspense fallback={<PageSkeleton />}>
+              <CreateQuest onBack={() => handleNavigate("dashboard")} />
+            </Suspense>
+          </SectionErrorBoundary>
         )
       case "profile":
-        return <Profile />
+        return (
+          <SectionErrorBoundary label="Profile">
+            <Profile />
+          </SectionErrorBoundary>
+        )
       case "leaderboard":
         return (
-          <Suspense fallback={<PageSkeleton />}>
-            <Leaderboard />
-          </Suspense>
+          <SectionErrorBoundary label="Leaderboard">
+            <Suspense fallback={<PageSkeleton />}>
+              <Leaderboard />
+            </Suspense>
+          </SectionErrorBoundary>
         )
       case "history":
         return (
-          <Suspense fallback={<PageSkeleton />}>
-            <History />
-          </Suspense>
+          <SectionErrorBoundary label="History">
+            <Suspense fallback={<PageSkeleton />}>
+              <History />
+            </Suspense>
+          </SectionErrorBoundary>
         )
       case "analytics":
         return (
-          <Suspense fallback={<PageSkeleton />}>
-            <AnalyticsPage />
-          </Suspense>
+          <SectionErrorBoundary label="Analytics">
+            <Suspense fallback={<PageSkeleton />}>
+              <AnalyticsPage />
+            </Suspense>
+          </SectionErrorBoundary>
         )
       case "creator":
         return (
-          <Suspense fallback={<PageSkeleton />}>
-            <CreatorProfile address={state.creatorAddress} />
-          </Suspense>
+          <SectionErrorBoundary label="Creator Profile">
+            <Suspense fallback={<PageSkeleton />}>
+              <CreatorProfile address={state.creatorAddress} />
+            </Suspense>
+          </SectionErrorBoundary>
         )
       case "creator-dashboard":
         return (
-          <Suspense fallback={<PageSkeleton />}>
-            <CreatorDashboard />
-          </Suspense>
+          <SectionErrorBoundary label="Creator Dashboard">
+            <Suspense fallback={<PageSkeleton />}>
+              <CreatorDashboard />
+            </Suspense>
+          </SectionErrorBoundary>
         )
       case "certificate":
         return (
-          <Suspense fallback={<PageSkeleton />}>
-            <CertificateView certificateId={state.certificateId ?? 0} />
-          </Suspense>
+          <SectionErrorBoundary label="Certificate View">
+            <Suspense fallback={<PageSkeleton />}>
+              <CertificateView certificateId={state.certificateId ?? 0} />
+            </Suspense>
+          </SectionErrorBoundary>
+        )
+      case "notifications":
+        return (
+          <SectionErrorBoundary label="Notifications">
+            <Suspense fallback={<PageSkeleton />}>
+              <NotificationsPage onBack={() => handleNavigate("dashboard")} />
+            </Suspense>
+          </SectionErrorBoundary>
         )
       case "terms":
-        return <TermsOfService />
+        return (
+          <SectionErrorBoundary label="Terms of Service">
+            <TermsOfService />
+          </SectionErrorBoundary>
+        )
       case "privacy":
-        return <PrivacyPolicy />
+        return (
+          <SectionErrorBoundary label="Privacy Policy">
+            <PrivacyPolicy />
+          </SectionErrorBoundary>
+        )
       default:
-        return <NotFound onNavigate={handleNavigate} />
+        return (
+          <SectionErrorBoundary label="Not Found">
+            <NotFound onNavigate={handleNavigate} />
+          </SectionErrorBoundary>
+        )
     }
   }
 
@@ -274,6 +334,8 @@ function App() {
             <SectionErrorBoundary label="Navigation">
               <Navbar activePage={state.page} onNavigate={handleNavigate} onLaunchTutorial={() => onboarding.open(0)} />
             </SectionErrorBoundary>
+            {/* Offline connectivity status (#1626) */}
+            <OfflineBanner />
             <ErrorBoundary key={`${state.page}-${state.questId ?? state.creatorAddress ?? ""}`}>
               <main id="main-content">
                 {PROTECTED_PAGES.has(state.page) ? (

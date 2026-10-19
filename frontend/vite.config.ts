@@ -17,23 +17,108 @@ export default defineConfig({
         name: "Lernza",
         short_name: "Lernza",
         description: "Learn-to-earn quests on Stellar",
-        theme_color: "#000000",
-        background_color: "#fafaf8",
+        // Must match the <meta name="theme-color"> in index.html; a mismatch
+        // makes the browser chrome flash between the two colours.
+        theme_color: "#FBFAF7",
+        background_color: "#FBFAF7",
         display: "standalone",
         start_url: "/",
         icons: [
+          // `purpose` values are per-entry and space-separated, so "any" and
+          // "maskable" must be separate entries rather than one "any maskable"
+          // entry: a maskable icon is cropped by the launcher to its safe zone,
+          // which the tight-cropped "any" artwork is not drawn to survive.
+          // Chrome's Lighthouse PWA audit fails on the combined form, and
+          // Android install prompts need the raster PNGs, not just SVG.
+          {
+            src: "/icons/icon-192.png",
+            sizes: "192x192",
+            type: "image/png",
+            purpose: "any",
+          },
+          {
+            src: "/icons/icon-512.png",
+            sizes: "512x512",
+            type: "image/png",
+            purpose: "any",
+          },
+          {
+            src: "/icons/icon-maskable-192.png",
+            sizes: "192x192",
+            type: "image/png",
+            purpose: "maskable",
+          },
+          {
+            src: "/icons/icon-maskable-512.png",
+            sizes: "512x512",
+            type: "image/png",
+            purpose: "maskable",
+          },
           {
             src: "/favicon.svg",
             sizes: "any",
             type: "image/svg+xml",
-            purpose: "any maskable",
+            purpose: "any",
           },
         ],
       },
 
       workbox: {
         globPatterns: ["**/*.{js,css,html,svg,woff2,png,jpg,jpeg}"],
+        // Offline-first navigation: serve the app shell while offline so
+        // cached quest data stays viewable without a connection (#1626).
+        navigateFallback: "/index.html",
         runtimeCaching: [
+          {
+            // App shell + navigations: fresh when online, cached fallback
+            // when offline so quests remain viewable.
+            urlPattern: ({ request }) => request.mode === "navigate",
+            handler: "NetworkFirst",
+            options: {
+              cacheName: "pages-cache",
+              expiration: {
+                maxEntries: 30,
+                maxAgeSeconds: 60 * 60 * 24 * 7, // 7 days
+              },
+              cacheableResponse: {
+                statuses: [0, 200],
+              },
+              networkTimeoutSeconds: 5,
+            },
+          },
+          {
+            // Static JS/CSS bundles: stale-while-revalidate keeps the UI
+            // instant on repeat visits while still picking up new deploys.
+            urlPattern: /\.(?:js|css)$/,
+            handler: "StaleWhileRevalidate",
+            options: {
+              cacheName: "static-assets-cache",
+              expiration: {
+                maxEntries: 60,
+                maxAgeSeconds: 60 * 60 * 24 * 30, // 30 days
+              },
+              cacheableResponse: {
+                statuses: [0, 200],
+              },
+            },
+          },
+          {
+            // Quest data + Stellar RPC reads: fresh when online, last-known
+            // response served while offline for cached quest viewing.
+            urlPattern: /^https:\/\/.*(horizon|soroban|stellar).*$/i,
+            handler: "NetworkFirst",
+            options: {
+              cacheName: "quest-data-cache",
+              expiration: {
+                maxEntries: 100,
+                maxAgeSeconds: 60 * 60 * 24, // 24 hours
+              },
+              cacheableResponse: {
+                statuses: [0, 200],
+              },
+              networkTimeoutSeconds: 5,
+            },
+          },
           {
             urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
             handler: "CacheFirst",
@@ -49,13 +134,18 @@ export default defineConfig({
             },
           },
           {
+            // Images + illustrations: stale-while-revalidate so repeat visits
+            // are instant offline while new artwork still propagates (#1626).
             urlPattern: /\.(?:png|jpg|jpeg|svg|gif|webp)$/,
-            handler: "CacheFirst",
+            handler: "StaleWhileRevalidate",
             options: {
               cacheName: "image-cache",
               expiration: {
                 maxEntries: 50,
                 maxAgeSeconds: 60 * 60 * 24 * 30, // 30 days
+              },
+              cacheableResponse: {
+                statuses: [0, 200],
               },
             },
           },

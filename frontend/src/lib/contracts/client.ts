@@ -10,6 +10,7 @@ import {
 } from "@stellar/stellar-sdk"
 import type { xdr } from "@stellar/stellar-sdk"
 import { signTransaction, getNetworkDetails, getAddress } from "@stellar/freighter-api"
+import { getActiveWalletAdapter } from "../wallets"
 import { env } from "../env"
 import { pushToast } from "../notifications"
 import { logContractCall } from "./logger"
@@ -99,10 +100,57 @@ export const rpcHealthManager = new RpcHealthManager({
   timeoutMs: RPC_TIMEOUT_MS,
   maxConsecutiveFailures: 3,
   healthCheckIntervalMs: 30000,
+  // Vitest reports MODE as "test". Health checks poll the network on a timer, so
+  // they are skipped there: an un-stopped interval produces dangling-timer
+  // failures and keeps the process alive after the assertions finish.
+  allowTimers: import.meta.env.MODE !== "test",
 })
 
-// Start health checks on module load
-rpcHealthManager.startHealthChecks()
+/**
+ * Number of mounted consumers of the periodic health checks. The interval is
+ * started when this goes 0 → 1 and stopped when it returns to 0, so mounting
+ * `useRpcHealth` in more than one place still yields exactly one timer.
+ */
+let healthCheckConsumers = 0
+
+/**
+ * Registers a consumer of the periodic health checks, starting the interval
+ * for the first one. Repeated calls join the existing set instead of stacking
+ * timers, so a remount or a hot reload cannot leak one.
+ */
+export function startRpcHealthChecks(): void {
+  healthCheckConsumers += 1
+  if (healthCheckConsumers === 1) {
+    rpcHealthManager.startHealthChecks()
+  }
+}
+
+/**
+ * Releases one health-check consumer, stopping the interval once the last one
+ * is gone. Safe to call when nothing is running.
+ */
+export function stopRpcHealthChecks(): void {
+  if (healthCheckConsumers === 0) return
+  healthCheckConsumers -= 1
+  if (healthCheckConsumers === 0) {
+    rpcHealthManager.stopHealthChecks()
+  }
+}
+
+/** Whether any consumer currently wants the periodic health checks. */
+export function areRpcHealthChecksRunning(): boolean {
+  return healthCheckConsumers > 0
+}
+
+// Re-evaluating this module builds a fresh RpcHealthManager, orphaning the
+// previous one's interval. Release it on dispose so a hot reload does not stack
+// a new timer on every save.
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    healthCheckConsumers = 0
+    rpcHealthManager.stopHealthChecks()
+  })
+}
 
 export let server = rpcHealthManager.getServer()
 
@@ -459,35 +507,15 @@ async function executeSignAndSubmit(
 
     handlers.onSigning?.()
 
-    const netBeforeSign = await getNetworkDetails()
-    if (!freighterNetworkMatches(netBeforeSign.networkPassphrase)) {
-      const message = `Transaction blocked: Freighter is on the wrong network. Expected ${getExpectedNetworkLabel()}. Switch Freighter to the app network and try again.`
-      logTx("network_check", "failed", { error: message })
-      observeFailure("network_check", message)
-      handlers.onError?.(message)
-      return {
-        status: TransactionStatus.Failed,
-        txHash: "",
-        error: message,
-      }
-    }
+    const activeAdapter = getActiveWalletAdapter()
+    let signedTxXdr: string
 
-    const signResult = await signTransaction(tx.toXDR(), {
-      networkPassphrase: NETWORK_PASSPHRASE,
-    })
-
-    if (typeof signResult === "object" && signResult !== null && "signedTxXdr" in signResult) {
-      const { signedTxXdr } = signResult
-      handlers.onSigned?.(signedTxXdr)
-
-      // Convert to Transaction Envelope XDR string for safety
-      const signedTx = new Transaction(signedTxXdr as string, NETWORK_PASSPHRASE)
-
-      const netAfterSign = await getNetworkDetails()
-      if (!freighterNetworkMatches(netAfterSign.networkPassphrase)) {
-        const message = NETWORK_MISMATCH_MESSAGE
-        logTx("network_check_post_sign", "failed", { error: message })
-        observeFailure("network_check_post_sign", message)
+    if (activeAdapter.id === "freighter") {
+      const netBeforeSign = await getNetworkDetails()
+      if (!freighterNetworkMatches(netBeforeSign.networkPassphrase)) {
+        const message = `Transaction blocked: Freighter is on the wrong network. Expected ${getExpectedNetworkLabel()}. Switch Freighter to the app network and try again.`
+        logTx("network_check", "failed", { error: message })
+        observeFailure("network_check", message)
         handlers.onError?.(message)
         return {
           status: TransactionStatus.Failed,
@@ -496,8 +524,51 @@ async function executeSignAndSubmit(
         }
       }
 
-      const { address: currentAddress } = await getAddress()
-      if (signedTx.source !== currentAddress) {
+      const signResult = await signTransaction(tx.toXDR(), {
+        networkPassphrase: NETWORK_PASSPHRASE,
+      })
+
+      if (typeof signResult === "object" && signResult !== null && "signedTxXdr" in signResult) {
+        signedTxXdr = (signResult as { signedTxXdr: string }).signedTxXdr
+      } else if (typeof signResult === "string") {
+        signedTxXdr = signResult
+      } else {
+        throw new Error("Invalid response from wallet signer")
+      }
+    } else {
+      const result = await activeAdapter.signTransaction(tx.toXDR(), {
+        networkPassphrase: NETWORK_PASSPHRASE,
+      })
+      signedTxXdr = result.signedTxXdr
+    }
+
+    if (signedTxXdr) {
+      handlers.onSigned?.(signedTxXdr)
+
+      // Convert to Transaction Envelope XDR string for safety
+      const signedTx = new Transaction(signedTxXdr, NETWORK_PASSPHRASE)
+
+      if (activeAdapter.id === "freighter") {
+        const netAfterSign = await getNetworkDetails()
+        if (!freighterNetworkMatches(netAfterSign.networkPassphrase)) {
+          const message = NETWORK_MISMATCH_MESSAGE
+          logTx("network_check_post_sign", "failed", { error: message })
+          observeFailure("network_check_post_sign", message)
+          handlers.onError?.(message)
+          return {
+            status: TransactionStatus.Failed,
+            txHash: "",
+            error: message,
+          }
+        }
+      }
+
+      const currentAddress =
+        activeAdapter.id === "freighter"
+          ? (await getAddress()).address
+          : (await activeAdapter.getAddress()).address
+
+      if (currentAddress && signedTx.source !== currentAddress) {
         const message = "Account changed after signing. Please re-confirm."
         logTx("account_check", "failed", { error: message })
         observeFailure("account_check", message)
@@ -651,6 +722,12 @@ export async function signAndSubmitTracked(
 // treat it as expired/dropped rather than leaving it pending indefinitely.
 const PENDING_TRANSACTION_EXPIRY_MS = 10 * 60 * 1000
 
+// `normalizeRpcStatus` upper-cases every status, so this comparison has to be
+// against the normalized form — comparing against a lowercase literal never
+// matched, which meant transactions the network had never seen were never
+// cleaned out of the pending set (#1802).
+const RPC_STATUS_NOT_FOUND = "NOT_FOUND"
+
 /**
  * Reconciles persisted pending transactions against ledger status (issue
  * #1478). Intended to run once when the app loads: for each transaction
@@ -683,7 +760,7 @@ export async function reconcilePendingTransactions(): Promise<void> {
             duration: 6000,
           })
           removePendingTransaction(tx.txHash)
-        } else if (status === "not_found") {
+        } else if (status === RPC_STATUS_NOT_FOUND) {
           if (Date.now() - tx.submittedAt > PENDING_TRANSACTION_EXPIRY_MS) {
             pushToast({
               message: `${tx.label}: transaction expired before confirmation. Please try again.`,
@@ -693,6 +770,15 @@ export async function reconcilePendingTransactions(): Promise<void> {
             removePendingTransaction(tx.txHash)
           }
           // Otherwise still genuinely in flight — leave it for the next reconciliation.
+        } else if (Date.now() - tx.submittedAt > PENDING_TRANSACTION_EXPIRY_MS) {
+          // Any other unrecognised status (e.g. a new Soroban RPC code) must
+          // not pin the record in the pending set forever either.
+          pushToast({
+            message: `${tx.label}: transaction status could not be confirmed. Please refresh.`,
+            type: "warning",
+            duration: 6000,
+          })
+          removePendingTransaction(tx.txHash)
         }
       } catch (error) {
         // RPC unreachable while checking — leave the record for a future attempt.

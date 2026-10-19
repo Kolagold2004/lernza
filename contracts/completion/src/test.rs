@@ -1,17 +1,17 @@
 #![cfg(test)]
 extern crate std;
 
+use crate::*;
 use common::Visibility;
 use soroban_sdk::{testutils::Address as _, Address, Env, String, Vec};
-use crate::*;
 
-use quest::QuestContract as QuestContractType;
-use milestone::MilestoneContract as MilestoneContractType;
 use certificate::CertificateContract as CertificateContractType;
+use milestone::MilestoneContract as MilestoneContractType;
+use quest::QuestContract as QuestContractType;
 
-use quest::QuestContractClient as QuestContractClient;
-use milestone::MilestoneContractClient as MilestoneContractClient;
-use certificate::CertificateContractClient as CertificateContractClient;
+use certificate::CertificateContractClient;
+use milestone::MilestoneContractClient;
+use quest::QuestContractClient;
 
 struct TestSetup {
     env: Env,
@@ -37,7 +37,12 @@ fn setup() -> TestSetup {
 
     QuestContractClient::new(&env, &quest).initialize(&admin);
     MilestoneContractClient::new(&env, &milestone).initialize(&admin, &quest, &certificate);
-    CompletionContractClient::new(&env, &completion).initialize(&admin, &quest, &milestone, &certificate);
+    CompletionContractClient::new(&env, &completion).initialize(
+        &admin,
+        &quest,
+        &milestone,
+        &certificate,
+    );
 
     TestSetup {
         env,
@@ -110,6 +115,30 @@ fn test_complete_quest_finalizes_certificate() {
             .get_quest_certificate(&quest_id, &s.recipient),
         token_id
     );
+}
+
+#[test]
+fn test_complete_quest_at_max_milestones_uses_bounded_batch_read() {
+    let s = setup();
+    let quest_id = create_quest(&s);
+    let milestone_client = MilestoneContractClient::new(&s.env, &s.milestone);
+
+    for _ in 0..milestone::MAX_MILESTONES {
+        let milestone_id = create_milestone(&s, quest_id);
+        milestone_client.verify_completion(&s.admin, &quest_id, &milestone_id, &s.recipient);
+    }
+
+    // Measure only finalization: milestone setup and verification happen in
+    // separate invocations. complete_quest performs one batch cross-contract
+    // read for all 50 completion flags and must stay within the VM budget.
+    s.env.cost_estimate().budget().reset_default();
+    let token_id = CompletionContractClient::new(&s.env, &s.completion).complete_quest(
+        &s.admin,
+        &quest_id,
+        &s.recipient,
+    );
+    assert!(token_id > 0);
+    assert!(s.env.cost_estimate().budget().cpu_instruction_cost() > 0);
 }
 
 #[test]

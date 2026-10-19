@@ -11,8 +11,19 @@ import { SmartError } from "@/components/error-states"
 import { SkeletonQuestList } from "@/components/ui/skeleton"
 import { CreatorAnalytics } from "./dashboard/creator-analytics"
 import { navigateToPath } from "@/lib/navigation"
+import { PageMetadata } from "@/components/PageMetadata"
+import { PAGE_METADATA } from "@/lib/page-metadata"
 
 export function CreatorDashboard() {
+  return (
+    <>
+      <PageMetadata {...PAGE_METADATA.creatorDashboard} />
+      <CreatorDashboardContent />
+    </>
+  )
+}
+
+function CreatorDashboardContent() {
   const { address, connected, connect } = useWallet()
 
   const {
@@ -31,7 +42,7 @@ export function CreatorDashboard() {
         ownedQuests.map(async quest => {
           const [enrollees, milestones, poolBalance] = await Promise.all([
             questClient.getEnrollees(quest.id),
-            milestoneClient.listMilestones(quest.id),
+            milestoneClient.getMilestones(quest.id),
             rewardsClient.getPoolBalance(quest.id),
           ])
 
@@ -81,7 +92,7 @@ export function CreatorDashboard() {
           <p className="text-muted-foreground mb-6 max-w-md">
             Connect your wallet to access the creator dashboard and manage your quests.
           </p>
-          <Button onClick={connect} className="shimmer-on-hover">
+          <Button onClick={() => void connect()} className="shimmer-on-hover">
             Connect Wallet
           </Button>
         </div>

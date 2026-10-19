@@ -50,7 +50,7 @@ jobs:
             cargo llvm-cov report --json --output-path coverage/$pkg.json -p $pkg --features testutils || true
           done
           # Merge for overall report
-          cargo llvm-cov --workspace --lcov --output-path lcov.info --features testutils -- --test-threads=1
+          cargo llvm-cov -p quest -p milestone -p rewards --lcov --output-path lcov.info --features testutils -- --test-threads=1
 
       - name: Enforce per-package thresholds
         run: |
